@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Optická iluze z obrázku</title>
+<style>
+*{box-sizing:border-box}
+:root{color:#121926;background:#f8f6f0;font:16px/1.5 system-ui,sans-serif;--accent:#3f45ce}
+body{margin:0}
+main{width:min(1020px,93%);margin:0 auto;min-height:100svh;display:grid;align-content:center;
+  grid-template-columns:1.04fr 1fr;gap:0 clamp(28px,6vw,82px);padding:38px 0}
+header{align-self:end}
+h1{font-size:clamp(38px,4.6vw,64px);letter-spacing:-.06em;line-height:1.01;margin:0 0 16px}
+h1 span{display:block;color:var(--accent)}
+p{margin:0 0 22px;color:#444d5e}
+section{grid-row:1/3;grid-column:2;align-self:center;justify-self:center;width:min(100%,58vh,470px)}
+canvas{display:block;width:100%;height:auto;background:#080e1a;border-radius:20px;cursor:pointer}
+nav{display:flex;justify-content:space-between;margin-top:12px;gap:10px}
+button,input{font:inherit;accent-color:var(--accent)}
+button,.download{font-weight:650;font-size:15px;cursor:pointer;padding:12px 18px;border:1px solid #d5d4ce;border-radius:12px;
+  background:transparent;color:inherit;text-decoration:none;text-align:center}
+button:hover,.download:hover{filter:brightness(.91);border-color:#858387}
+:focus-visible{outline:3px solid #ff8b38;outline-offset:3px}
+nav button{flex:1}
+button:disabled,fieldset:disabled{opacity:.55;cursor:wait}
+#pick{padding:21px 12px;width:100%;background:#fffefa;border:2px dashed #b3b0d7;color:var(--accent);font-size:18px}
+#pick small{font-weight:450;display:block;font-size:14px;color:#545967;margin-top:3px;overflow-wrap:anywhere}
+#pick.drag{background:#e2e4ff;border-color:#3934be}
+fieldset{border:0;padding:0;margin:18px 0;min-width:0}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px 0}
+#threshold{width:100%;margin:0}
+input[type=checkbox]{width:17px;height:17px;margin:0;vertical-align:-2px}
+.primary,.download{color:white;background:var(--accent);width:100%;border:0;padding:15px;font-size:16px}
+.download{display:block;margin-top:10px;background:#17634e}
+[hidden]{display:none!important}
+#info{margin-top:12px;font-size:14px;min-height:42px}
+@media(max-width:740px){
+ main{display:flex;flex-direction:column;max-width:470px;padding:24px 0}
+ section{width:min(100%,44vh);margin:0 auto 20px}
+ h1 span{display:inline}
+ h1{font-size:36px;margin-bottom:10px}
+ nav button{padding:10px 6px;font-size:14px}
+ p{margin-bottom:16px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Optická iluze <span>z obrázku</span></h1>
+<p>Za pohybu se motiv objeví. Zastav náhled a sleduj, jak splyne s pozadím.</p>
+</header>
+<section>
+<canvas id="preview" width="540" height="720" aria-label="Náhled optické iluze"></canvas>
+<nav>
+<button id="play">Pozastavit</button>
+<button id="reveal">Odhalit motiv</button>
+</nav>
+</section>
+<div>
+<button id="pick">+ Vybrat obrázek<small id="fileName">Nebo sem přetáhni PNG, JPG či WebP</small></button>
+<input hidden id="file" type="file" accept="image/png,image/jpeg,image/webp">
+<fieldset id="settings">
+<label class="row" for="threshold">Práh jasu <output id="value">150</output></label>
+<input id="threshold" type="range" min="1" max="255" value="150">
+<label class="row"><span><input id="contrast" type="checkbox"> Zvýraznit motiv barvami</span></label>
+</fieldset>
+<button class="primary" id="save">Vytvořit video · 12 s</button>
+<a id="link" hidden class="download">Stáhnout video</a>
+<p id="info" role="status">Obrázek se zpracuje přímo v prohlížeči. Ukázku můžeš vyzkoušet i bez souboru.</p>
+</div>
+</main>
+<script>
+'use strict';
+const byId=id=>document.getElementById(id);
+const canvas=byId('preview');
+const ctx=canvas.getContext('2d',{alpha:false});
+const pick=byId('pick'), play=byId('play'), reveal=byId('reveal');
+const info=byId('info'), file=byId('file'), threshold=byId('threshold');
+const contrast=byId('contrast'), save=byId('save'), link=byId('link');
+const width=1080, height=1440, frames=360;
+function surface(w,h){
+  const element=document.createElement('canvas');
+  element.width=w;
+  element.height=h;
+  return element.getContext('2d',{willReadFrequently:true});
+}
+const artwork=surface(width,height);
+const guide=surface(width,height);
+const overlay=surface(width,height);
+const mask=new Uint8Array(width*height);
+let running=!matchMedia('(prefers-reduced-motion: reduce)').matches;
+let showMask=false, busy=false, loading=false, time=0, previous=0, displayed=-1;
+const palette=['#ed3c43','#ff7740','#e22543','#ffc547','#ffebb3','#1ab5ac',
+ '#4dd798','#437bd6','#85bcef','#e6ce88','#2e8587','#c44338'];
+const count=23500;
+let seed=12719;
+function random(){
+  seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+  return seed/4294967296;
+}
+// Two equivalent sets move in opposite directions. A single centre test
+// keeps dashes whole along the contour, even on a paused frame.
+const strokes=Array.from({length:count*2},(_,i)=>{
+  const angle=random()*Math.PI, radius=3+random()*5;
+  return {x:Math.floor(random()*width), y:Math.floor(random()*height),
+    dx:Math.cos(angle)*radius,dy:Math.sin(angle)*radius,dir:i%2?1:-1};
+});
+const group=650;
+function draw(target,n){
+  target.fillStyle='#080e1a';
+  target.fillRect(0,0,width,height);
+  target.lineCap='round';
+  for(let i=0;i<strokes.length;i+=group){
+    const batch=i/group;
+    target.beginPath();
+    target.strokeStyle=palette[batch%palette.length];
+    target.globalAlpha=.60+(batch*7%11)*.04;
+    target.lineWidth=3.1+(batch*3%7)*.4;
+    for(let j=i;j<Math.min(i+group,strokes.length);j++){
+      const s=strokes[j];
+      const x=(s.x+s.dir*n*3+width)%width;
+      if(mask[s.y*width+x] !== (s.dir===1?1:0)) continue;
+      target.moveTo(x-s.dx,s.y-s.dy);
+      target.lineTo(x+s.dx,s.y+s.dy);
+    }
+    target.stroke();
+  }
+  target.globalAlpha=1;
+  if(contrast.checked) target.drawImage(overlay.canvas,0,0);
+}
+function defaultArt(){
+  const g=artwork;
+  g.fillStyle='#ffc04a';
+  g.beginPath();
+  g.moveTo(115,600);g.lineTo(112,222);g.lineTo(407,422);
+  g.bezierCurveTo(485,404,595,404,673,422);
+  g.lineTo(968,222);g.lineTo(965,600);
+  g.bezierCurveTo(1150,1230,-70,1230,115,600);
+  g.fill();
+  g.fillStyle='#161935'; g.strokeStyle='#161935';g.lineCap='round';g.lineWidth=33;
+  for(const sign of [-1,1]){
+    g.save();g.translate(540,705);g.scale(sign,1);
+    g.beginPath();g.moveTo(160,-20);g.bezierCurveTo(220,-98,294,-84,352,-46);
+    g.bezierCurveTo(312,30,223,45,160,-20);g.fill();
+    g.beginPath();g.moveTo(255,-242);g.lineTo(373,-368);g.lineTo(356,-159);g.fill();
+    g.beginPath();g.moveTo(0,163);g.bezierCurveTo(10,208,87,224,127,164);g.stroke();
+    g.fillStyle='#ffc04a';g.beginPath();g.arc(252,-22,27,0,2*Math.PI);g.fill();g.restore();
+  }
+  g.beginPath();g.moveTo(462,783);g.lineTo(618,783);g.lineTo(540,883);g.fill();
+}
+let source, transparent=false, darkObject=false, valid=false;
+function analyse(){
+  source=artwork.getImageData(0,0,width,height);
+  const rgba=source.data;
+  const bins=new Uint32Array(256);
+  let alpha=0;
+  for(let i=0;i<mask.length;i++){
+    const p=i*4;
+    if(rgba[p+3]<128)continue;
+    const luminance=Math.round(rgba[p]*.299+rgba[p+1]*.587+rgba[p+2]*.114);
+    bins[luminance]++;
+    alpha++;
+  }
+  // Estimate the separation between dark and bright pixels (Otsu).
+  let sum=0, best=0, split=150, below=0, subtotal=0;
+  bins.forEach((v,i)=>sum+=i*v);
+  for(let i=0;i<255;i++){
+    subtotal+=bins[i]*i;below+=bins[i];
+    if(!below || below===alpha)continue;
+    const score=(subtotal*alpha-sum*below)**2/(below*(alpha-below));
+    if(score>best){best=score;split=i+1}
+  }
+  // With transparency the dominant region is the subject itself. Otherwise
+  // use the edges of the photograph to estimate the background brightness.
+  const dark=bins.slice(0,split).reduce((a,b)=>a+b,0);
+  darkObject=transparent ? dark>alpha/2 : dark<alpha/2;
+  if(!transparent){
+    let rim=0, darkRim=0;
+    for(let i=width;i<mask.length-width;i+=3){
+      const p=4*i;
+      if(rgba[p+3]<128)continue;
+      if(rgba[p-1]>=128 && rgba[p+7]>=128 &&
+         rgba[p-4*width+3]>=128 && rgba[p+4*width+3]>=128)continue;
+      rim++;
+      if(Math.round(rgba[p]*.299+rgba[p+1]*.587+rgba[p+2]*.114)<split)darkRim++;
+    }
+    if(rim && Math.abs(darkRim/rim-.5)>.15)darkObject=darkRim<rim/2;
+  }
+  threshold.value=split;
+  update();
+}
+function resetDownload(){
+  if(link.hasAttribute('href')) URL.revokeObjectURL(link.href);
+  link.removeAttribute('href');
+  link.hidden=true;
+}
+function update(){
+  resetDownload();
+  const limit=Number(threshold.value);
+  byId('value').value=limit;
+  const rgba=source.data;
+  const plain=guide.createImageData(width,height);
+  const tint=overlay.createImageData(width,height);
+  let active=0, pixels=0;
+  for(let i=0;i<mask.length;i++){
+    const p=i*4;
+    const solid=rgba[p+3]>=128;
+    const dark=Math.round(rgba[p]*.299+rgba[p+1]*.587+rgba[p+2]*.114)<limit;
+    mask[i]=solid && dark===darkObject?1:0;
+    active+=mask[i];
+    if(solid)pixels++;
+  }
+  // A single-colour PNG can be represented entirely by its alpha channel.
+  if(transparent && (active<pixels*.035 || active>pixels*.965)){
+    active=pixels;
+    for(let i=0;i<mask.length;i++)mask[i]=rgba[4*i+3]>=128?1:0;
+  }
+  for(let i=0;i<mask.length;i++){
+    const p=i*4;
+    const fill=mask[i]?250:15;
+    plain.data[p]=plain.data[p+1]=plain.data[p+2]=fill;
+    plain.data[p+3]=255;
+    const colored=transparent?rgba[p+3]>=128:mask[i];
+    for(let k=0;k<3;k++) tint.data[p+k]=colored?rgba[p+k]:8;
+    tint.data[p+3]=colored?190:135;
+  }
+  guide.putImageData(plain,0,0);
+  overlay.putImageData(tint,0,0);
+  valid=active>0 && (transparent || active<pixels);
+  save.disabled=!valid;
+  displayed=-1;
+  info.textContent=valid?'Obrázek se zpracuje přímo v prohlížeči.':'Motiv splývá s pozadím. Posuň práh jasu nebo vyber jiný obrázek.';
+}
+function toggle(){
+  if(busy)return;
+  running=!running;
+  play.textContent=running?'Pozastavit':'Přehrát';
+}
+function toggleMask(){
+  showMask=!showMask;
+  play.disabled=showMask;
+  reveal.textContent=showMask?'Zpět k iluzi':'Odhalit motiv';
+  reveal.setAttribute('aria-pressed',String(showMask));
+  displayed=-1;
+}
+function refresh(now){
+  if(running && !showMask && previous) time=(time+now-previous)%12000;
+  previous=now;
+  const n=Math.floor(time*.03);
+  if(displayed!==n){
+    if(showMask) ctx.drawImage(guide.canvas,0,0);
+    else draw(ctx,n);
+    displayed=n;
+  }
+  requestAnimationFrame(refresh);
+}
+async function loadImage(blob){
+  if(!blob || busy || loading)return;
+  loading=true;
+  pick.disabled=save.disabled=true;
+  const url=URL.createObjectURL(blob);
+  try{
+    if(!['image/png','image/jpeg','image/webp'].includes(blob.type))throw Error();
+    const img=new Image();
+    img.src=url;
+    await img.decode();
+    const scale=.92*Math.min(width/img.naturalWidth,height/img.naturalHeight);
+    const w=Math.max(1,Math.round(img.naturalWidth*scale)), h=Math.max(1,Math.round(img.naturalHeight*scale));
+    const x=Math.floor((width-w)/2), y=Math.floor((height-h)/2);
+    artwork.clearRect(0,0,width,height);
+    artwork.drawImage(img,x,y,w,h);
+    const data=artwork.getImageData(x,y,w,h).data;
+    transparent=false;
+    for(let p=3;p<data.length;p+=4) if(data[p]<128){transparent=true;break}
+    analyse();
+    if(showMask)toggleMask();
+    byId('fileName').textContent=blob.name;
+    if(valid)info.textContent='Pro kontrolu zvol Odhalit motiv. Podle potřeby uprav práh jasu.';
+  }catch{
+    info.textContent='Obrázek se nepodařilo načíst. Zkus PNG, JPG nebo WebP.';
+  }finally{
+    URL.revokeObjectURL(url);
+    loading=pick.disabled=false;
+    save.disabled=!valid;
+    file.value='';
+  }
+}
+pick.onclick=()=>file.click();
+file.onchange=()=>loadImage(file.files[0]);
+document.ondragover=e=>{e.preventDefault();pick.classList.add('drag')};
+document.ondragleave=()=>pick.classList.remove('drag');
+document.ondrop=e=>{e.preventDefault();pick.classList.remove('drag');loadImage(e.dataTransfer.files[0])};
+threshold.oninput=update;
+contrast.onchange=()=>{resetDownload();displayed=-1};
+reveal.onclick=toggleMask;
+play.onclick=canvas.onclick=toggle;
+ctx.scale(.5,.5);
+defaultArt();
+transparent=true;
+analyse();
+play.textContent=running?'Pozastavit':'Přehrát';
+requestAnimationFrame(refresh);
+
+// A single, silent AVC track. Samples are stored contiguously, in decode
+// order, with one timestamp every 1/30 second and no frame reordering.
+function mp4(samples,config){
+  const u32=n=>[n>>>24,n>>>16&255,n>>>8&255,n&255];
+  const u16=n=>[n>>>8&255,n&255];
+  const text=s=>Array.from(s,c=>c.charCodeAt(0));
+  const zeros=n=>new Array(n).fill(0);
+  function box(name,...fields){
+    const body=fields.flat();
+    return [...u32(body.length+8),...text(name),...body];
+  }
+  const full=(name,...fields)=>box(name,zeros(4),...fields);
+  const bytes=v=>new Uint8Array(v);
+  const identity=[65536,0,0,0,65536,0,0,0,1073741824].flatMap(u32);
+  const signature=box('ftyp',text('isom'),u32(512),text('isomiso2avc1mp41'));
+  const timing=[...zeros(8),...u32(30),...u32(samples.length)];
+  const movie=full('mvhd',timing,u32(65536),u16(256),zeros(10),identity,zeros(24),u32(2));
+  const track=box('tkhd',u32(7),zeros(8),u32(1),zeros(4),u32(samples.length),
+    zeros(16),identity,u32(width*65536),u32(height*65536));
+  const media=full('mdhd',timing,u16(0x55c4),zeros(2));
+  const handler=full('hdlr',zeros(4),text('vide'),zeros(12),text('Video'),[0]);
+  const data=box('dinf',full('dref',u32(1),box('url ',u32(1))));
+  const description=box('avc1',zeros(6),u16(1),zeros(16),u16(width),u16(height),
+    u32(72*65536),u32(72*65536),zeros(4),u16(1),zeros(32),u16(24),u16(65535),
+    box('avcC',Array.from(config)));
+  const keys=samples.flatMap((s,i)=>s.key?[i+1]:[]);
+  function metadata(offset){
+    const table=box('stbl',
+      full('stsd',u32(1),description),
+      full('stts',u32(1),u32(samples.length),u32(1)),
+      full('stss',u32(keys.length),keys.flatMap(u32)),
+      full('stsc',u32(1),u32(1),u32(samples.length),u32(1)),
+      full('stsz',u32(0),u32(samples.length),samples.flatMap(s=>u32(s.bytes.length))),
+      full('stco',u32(1),u32(offset)));
+    const info=box('minf',box('vmhd',u32(1),zeros(8)),data,table);
+    return box('moov',movie,box('trak',track,box('mdia',media,handler,info)));
+  }
+  const header=metadata(signature.length+metadata(0).length+8);
+  const total=samples.reduce((n,s)=>n+s.bytes.length,0);
+  const dataHeader=[...u32(total+8),...text('mdat')];
+  return new Blob([bytes(signature),bytes(header),bytes(dataHeader),...samples.map(s=>s.bytes)],{type:'video/mp4'});
+}
+const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
+async function encodeMP4(target){
+  const options={codec:'avc1.420028',width,height,framerate:30,bitrate:18000000,
+    latencyMode:'realtime',avc:{format:'avc'}};
+  if(!window.VideoEncoder || !(await VideoEncoder.isConfigSupported(options)).supported)throw Error();
+  const samples=[];
+  let config,failure;
+  const encoder=new VideoEncoder({
+    output(chunk,metadata){
+      const bytes=new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      if(metadata?.decoderConfig?.description) config=new Uint8Array(metadata.decoderConfig.description);
+      samples.push({bytes,key:chunk.type==='key',time:chunk.timestamp});
+    },
+    error(e){failure=e}
+  });
+  try{
+    encoder.configure(options);
+    for(let n=0;n<frames;n++){
+      if(failure) throw failure;
+      draw(target,n);
+      const frame=new VideoFrame(target.canvas,{timestamp:Math.round(n*1e6/30)});
+      encoder.encode(frame,{keyFrame:n%90===0});
+      frame.close();
+      if(n%6===0){
+        save.textContent='Vytvářím MP4 · '+Math.round(n*100/frames)+' %';
+        await tick();
+      }
+      while(encoder.encodeQueueSize>8 && !failure) await tick();
+    }
+    await encoder.flush();
+    if(!config || samples.length!==frames || samples.some((s,i)=>s.time!==Math.round(i*1e6/30)))throw Error();
+    return mp4(samples,config);
+  }finally{if(encoder.state!=='closed') encoder.close()}
+}
+async function record(target){
+  const mimeType=['video/webm;codecs=vp9','video/webm;codecs=vp8','video/mp4'].find(m=>MediaRecorder.isTypeSupported(m));
+  if(!mimeType) throw Error();
+  const stream=target.canvas.captureStream(30);
+  try{
+    const recorder=new MediaRecorder(stream,{mimeType,videoBitsPerSecond:18000000});
+    const chunks=[];
+    return await new Promise((resolve,reject)=>{
+      recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+      recorder.onerror=()=>reject(Error());
+      recorder.onstop=()=>resolve(new Blob(chunks,{type:mimeType}));
+      draw(target,0);
+      recorder.start();
+      const start=performance.now();
+      function capture(now){
+        if(recorder.state!=='recording')return;
+        const n=Math.max(0,Math.floor((now-start)*.03));
+        if(n>=frames || document.hidden){
+          if(document.hidden)reject(Error());
+          recorder.stop();
+          return;
+        }
+        draw(target,n);
+        save.textContent='Nahrávám · '+Math.round(n*100/frames)+' %';
+        requestAnimationFrame(capture);
+      }
+      requestAnimationFrame(capture);
+    });
+  }finally{stream.getTracks().forEach(t=>t.stop())}
+}
+save.onclick=async()=>{
+  if(loading || busy || !valid)return;
+  if(showMask)toggleMask();
+  resetDownload();
+  const controls=[save,pick,byId('settings'),play,reveal];
+  controls.forEach(button=>button.disabled=true);
+  const wasRunning=running;
+  busy=true;
+  running=false;
+  info.textContent='Během exportu nech tuto kartu otevřenou.';
+  const target=document.createElement('canvas');
+  target.width=width;
+  target.height=height;
+  const render=target.getContext('2d',{alpha:false});
+  try{
+    let video;
+    try{video=await encodeMP4(render)} catch {video=await record(render)}
+    if(!video.size)throw Error();
+    const extension=video.type.startsWith('video/mp4')?'mp4':'webm';
+    link.href=URL.createObjectURL(video);
+    link.download=(contrast.checked?'kontrast':'iluze')+'.'+extension;
+    link.textContent='Stáhnout '+extension.toUpperCase()+' · '+(video.size/1e6).toFixed(1)+' MB';
+    link.hidden=false;
+    info.textContent='Video je připravené. Před změnou obrázku nebo nastavení ho ulož.';
+  }catch{
+    info.textContent='Export se nezdařil. Nech kartu v popředí nebo zkus aktuální Chrome na počítači.';
+  }finally{
+    busy=false;
+    running=wasRunning;
+    controls.forEach(button=>button.disabled=false);
+    save.textContent='Vytvořit video · 12 s';
+  }
+};
+</script>
+</body>
+</html>
